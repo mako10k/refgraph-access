@@ -25,7 +25,8 @@
     "lint": "eslint .",
     "format": "prettier --check .",
     "format:write": "prettier --write .",
-    "check": "npm run format && npm run lint && npm run typecheck && npm test && npm run build",
+    "check": "npm run format && npm run lint && npm run typecheck && npm test && npm run build && npm run smoke:package",
+    "smoke:package": "bash scripts/smoke-package.sh",
     "prepack": "npm run build"
   },
   "devDependencies": {
