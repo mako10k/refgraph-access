@@ -4,9 +4,12 @@ import { AccessError } from './errors.js'
 import {
   PERMISSIONS,
   type AccessOptions,
+  type FencingToken,
   type Grant,
   type NamespaceID,
   type NamespaceLifecycle,
+  type NamespaceMutationContext,
+  type NamespaceMutationKind,
   type NamespaceRecord,
   type NamespaceRepository,
   type NamespaceView,
@@ -32,6 +35,7 @@ export class NamespaceAccess {
   readonly #createId: () => NamespaceID
   readonly #defaultTtlMs: number
   readonly #maximumTtlMs: number
+  readonly #fencingToken: FencingToken | undefined
 
   constructor(
     readonly repository: NamespaceRepository,
@@ -41,6 +45,7 @@ export class NamespaceAccess {
     this.#createId = options.createId ?? (() => namespaceId(`ns_${randomUUID()}`))
     this.#defaultTtlMs = options.defaultTtlMs ?? DAY_MS
     this.#maximumTtlMs = options.maximumTtlMs ?? 30 * DAY_MS
+    this.#fencingToken = options.fencingToken
   }
 
   async provisionUserRoot(owner: PrincipalID): Promise<NamespaceRecord> {
@@ -72,6 +77,7 @@ export class NamespaceAccess {
     }
     const record: NamespaceRecord = {
       id: this.#createId(),
+      revision: 1,
       parentId: null,
       rootKind: 'project',
       rootId: projectId,
@@ -80,7 +86,7 @@ export class NamespaceAccess {
       lifecycle: { kind: 'persistent' },
       grants: normalized,
     }
-    await this.repository.put(record)
+    await this.repository.create(record, this.#mutationContext('namespace_created'))
     return record
   }
 
@@ -111,6 +117,7 @@ export class NamespaceAccess {
     }
     const record: NamespaceRecord = {
       id: this.#createId(),
+      revision: 1,
       parentId: parent.id,
       rootKind: parent.rootKind,
       rootId: parent.rootId,
@@ -119,7 +126,7 @@ export class NamespaceAccess {
       lifecycle: this.#createLifecycle(input.lifecycle),
       grants,
     }
-    await this.repository.put(record)
+    await this.repository.create(record, this.#mutationContext('namespace_created'))
     return record
   }
 
@@ -134,8 +141,12 @@ export class NamespaceAccess {
     if (siblings.some((sibling) => sibling.id !== id && sibling.slug === slug)) {
       throw new AccessError('NAMESPACE_CONFLICT', `namespace slug already exists: ${slug}`)
     }
-    const renamed = { ...record, slug }
-    await this.repository.put(renamed)
+    const renamed = { ...record, revision: record.revision + 1, slug }
+    await this.repository.compareAndSwap(
+      record.revision,
+      renamed,
+      this.#mutationContext('namespace_renamed'),
+    )
     return renamed
   }
 
@@ -149,8 +160,16 @@ export class NamespaceAccess {
     if (record.lifecycle.kind !== 'ephemeral') {
       throw new AccessError('INVALID_LIFECYCLE', 'only ephemeral namespaces can be renewed')
     }
-    const renewed = { ...record, lifecycle: this.#ephemeralLifecycle(ttlMs) }
-    await this.repository.put(renewed)
+    const renewed = {
+      ...record,
+      revision: record.revision + 1,
+      lifecycle: this.#ephemeralLifecycle(ttlMs),
+    }
+    await this.repository.compareAndSwap(
+      record.revision,
+      renewed,
+      this.#mutationContext('namespace_renewed'),
+    )
     return renewed
   }
 
@@ -158,8 +177,16 @@ export class NamespaceAccess {
     const record = await this.#requireActive(id)
     await this.#requirePermission(actor, record, 'manage_namespace')
     if (record.lifecycle.kind !== 'ephemeral') return record
-    const promoted = { ...record, lifecycle: { kind: 'persistent' } as const }
-    await this.repository.put(promoted)
+    const promoted = {
+      ...record,
+      revision: record.revision + 1,
+      lifecycle: { kind: 'persistent' } as const,
+    }
+    await this.repository.compareAndSwap(
+      record.revision,
+      promoted,
+      this.#mutationContext('namespace_promoted'),
+    )
     return promoted
   }
 
@@ -218,6 +245,7 @@ export class NamespaceAccess {
   ): Promise<NamespaceRecord> {
     const record: NamespaceRecord = {
       id: this.#createId(),
+      revision: 1,
       parentId: null,
       rootKind,
       rootId,
@@ -226,8 +254,12 @@ export class NamespaceAccess {
       lifecycle: { kind: 'persistent' },
       grants: [{ principal: owner, permissions: PERMISSIONS }],
     }
-    await this.repository.put(record)
+    await this.repository.create(record, this.#mutationContext('namespace_created'))
     return record
+  }
+
+  #mutationContext(kind: NamespaceMutationKind): NamespaceMutationContext {
+    return this.#fencingToken === undefined ? { kind } : { kind, fencingToken: this.#fencingToken }
   }
 
   #createLifecycle(

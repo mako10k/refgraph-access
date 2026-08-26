@@ -25,6 +25,19 @@ await access.resolve(caller, 'user:/scratch', 'write')
 await access.promote(caller, scratch.id)
 ```
 
+## Durable repository candidate
+
+`LocalNamespaceRepository` is a Linux local-filesystem candidate for the first bounded,
+single-host deployment. It explicitly creates or opens a repository, binds the access database to
+one core repository and externally allocated database epoch, rejects a second writer, and requires
+the current coordinator fencing token for every mutation. Namespace CAS and its outbox record are
+published by one atomic state-file replacement.
+
+The adapter is not an epoch allocator. A recovery-only `EpochLedger` implementation outside the
+access-database restore set must allocate and verify the supplied identity. No production use,
+backup policy, restore procedure, or backend selection is accepted by the presence of this
+candidate; see repository ADR-0001, `docs/adr/0001-local-filesystem-durable-repository.md`.
+
 ## Security invariants
 
 - `user:/...` is resolved relative to the authenticated principal supplied by the host.
@@ -34,10 +47,14 @@ await access.promote(caller, scratch.id)
 - Child grants cannot exceed the same principal's permissions on the parent.
 - Reads do not extend TTL. Renewal and promotion are explicit writes.
 - The in-memory repository is a test/reference adapter, not a durable authorization store.
+- The durable candidate rejects unleased, expired, foreign-composition, and stale-token writes.
+- An uncertain post-rename durability result fences the open repository until it is closed and
+  reopened from canonical state.
 
 ## Next boundaries
 
-- durable transactional repository and compare-and-swap mutation contract
+- accept or replace the proposed durable backend and define finite size/duration, backup, and
+  restore bounds
 - Principal-bound object staging receipts and authorized semantic query facade
 - expiry scan/tombstone/idempotent purge port
 - server-owned OAuth, project membership, audit logging, budgets, HTTP, and MCP integration

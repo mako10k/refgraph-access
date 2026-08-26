@@ -18,6 +18,7 @@ cd "$consumer_root"
 node --input-type=module <<'EOF'
 import {
   AccessError,
+  LocalNamespaceRepository,
   MemoryNamespaceRepository,
   NamespaceAccess,
   namespaceId,
@@ -25,6 +26,9 @@ import {
 } from '@mako10k/refgraph-access'
 
 if (typeof AccessError !== 'function') throw new Error('AccessError runtime export is missing')
+if (typeof LocalNamespaceRepository !== 'function') {
+  throw new Error('LocalNamespaceRepository runtime export is missing')
+}
 if (typeof MemoryNamespaceRepository !== 'function') {
   throw new Error('MemoryNamespaceRepository runtime export is missing')
 }
