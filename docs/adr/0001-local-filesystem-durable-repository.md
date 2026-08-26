@@ -43,7 +43,8 @@ Evidence:
 - E-ACCESS-DUR-008: `test/local-repository.test.ts` contains limit exhaustion, timeout fencing,
   active/stale lock, recovery marker, closed snapshot, restore hash, epoch rebinding, and old-epoch
   fencing tests. `npm run check` passed on 2026-08-26 with all 19 tests, build, and installed-package
-  smoke; exact-commit readback remains pending.
+  smoke. Exact-commit readback is recorded in the external portfolio orchestration repository to
+  avoid a self-referential commit identifier in this ADR.
 
 Claims:
 
@@ -158,7 +159,8 @@ Neutral:
 ## Review
 
 - Specialist review: the bounded recovery revision passed formatting, lint, typecheck, all 19
-  tests, build, and installed-package smoke on 2026-08-26; exact-commit readback remains pending.
+  tests, build, and installed-package smoke on 2026-08-26. Exact-commit readback is maintained by
+  the portfolio orchestration record.
 - Non-specialist review: the owner selected this as the initial single-host candidate, not as an
   Accepted backend. Exact bounded-contract review remains pending.
 - Root-chain review: implementation is linked to the accepted portfolio storage contract, while
@@ -175,13 +177,15 @@ Neutral:
   timeout markers, exact offline stale-lock recovery, closed snapshot hashing, epoch-scoped fencing,
   and external-ledger restore rebinding. References: C-ACCESS-DUR-005, C-ACCESS-DUR-006,
   C-ACCESS-DUR-007.
-- A-ACCESS-DUR-004 [verification executed; owner review pending]: Full repository checks passed;
-  bind the result to one exact commit and review whether the bounded contract may become Accepted.
+- A-ACCESS-DUR-004 [verification and external binding executed; owner review pending]: Full
+  repository checks passed and the orchestration record binds the candidate commit; review whether
+  the bounded contract may become Accepted.
   References: C-ACCESS-DUR-004, C-ACCESS-DUR-005, C-ACCESS-DUR-006, C-ACCESS-DUR-007.
 
 ## Follow-ups
 
-- Complete A-ACCESS-DUR-004 without changing this ADR from Proposed automatically.
+- Complete the owner-review portion of A-ACCESS-DUR-004 without changing this ADR from Proposed
+  automatically.
 - Keep the integration task active or suspended, not complete, until the backend decision and exact
   acceptance evidence are recorded.
 - Do not start receipt/facade/lifecycle work, production repository creation, root mutation, purge,
