@@ -18,6 +18,7 @@ cd "$consumer_root"
 node --input-type=module <<'EOF'
 import {
   AccessError,
+  LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES,
   LocalNamespaceRepository,
   MemoryNamespaceRepository,
   NamespaceAccess,
@@ -26,6 +27,9 @@ import {
 } from '@mako10k/refgraph-access'
 
 if (typeof AccessError !== 'function') throw new Error('AccessError runtime export is missing')
+if (LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES !== 64 * 1024 * 1024) {
+  throw new Error('Local repository absolute state limit export is invalid')
+}
 if (typeof LocalNamespaceRepository !== 'function') {
   throw new Error('LocalNamespaceRepository runtime export is missing')
 }

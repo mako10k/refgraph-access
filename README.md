@@ -38,6 +38,12 @@ access-database restore set must allocate and verify the supplied identity. No p
 backup policy, restore procedure, or backend selection is accepted by the presence of this
 candidate; see repository ADR-0001, `docs/adr/0001-local-filesystem-durable-repository.md`.
 
+Creation requires finite state-byte, namespace, outbox, mutation-duration, and lease-duration
+limits. They are persisted and exact-limit readback is required on open. Timeout or ambiguous
+post-rename results leave a durable recovery marker; active or unprovable writer locks are never
+removed. The offline snapshot, stale-lock, and external-ledger epoch-rebind sequence is documented
+in `docs/runbooks/local-repository-recovery.md`.
+
 ## Security invariants
 
 - `user:/...` is resolved relative to the authenticated principal supplied by the host.
@@ -48,13 +54,14 @@ candidate; see repository ADR-0001, `docs/adr/0001-local-filesystem-durable-repo
 - Reads do not extend TTL. Renewal and promotion are explicit writes.
 - The in-memory repository is a test/reference adapter, not a durable authorization store.
 - The durable candidate rejects unleased, expired, foreign-composition, and stale-token writes.
+- Fencing tokens include the database epoch, so disaster restore cannot reuse an old token domain.
 - An uncertain post-rename durability result fences the open repository until it is closed and
-  reopened from canonical state.
+  recovered from canonical state using exact external evidence.
 
 ## Next boundaries
 
-- accept or replace the proposed durable backend and define finite size/duration, backup, and
-  restore bounds
+- verify and explicitly accept or replace the bounded durable candidate; select measured deployment
+  limits and an external backup/EpochLedger operating policy
 - Principal-bound object staging receipts and authorized semantic query facade
 - expiry scan/tombstone/idempotent purge port
 - server-owned OAuth, project membership, audit logging, budgets, HTTP, and MCP integration

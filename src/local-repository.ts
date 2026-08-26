@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
-import { lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
 
 import { AccessError } from './errors.js'
 import { assertCreate, assertReplacement } from './memory-repository.js'
@@ -11,6 +12,7 @@ import {
   type CoordinatorLease,
   type CoordinatorLeaseRequest,
   type DurableNamespaceRepository,
+  type EpochLedgerEntry,
   type FencingToken,
   type Grant,
   type NamespaceID,
@@ -27,9 +29,14 @@ const STATE_SCHEMA = 'refgraph-access/local-namespace-state/v1'
 const LOCK_SCHEMA = 'refgraph-access/local-writer-lock/v1'
 const STATE_FILENAME = 'state.json'
 const LOCK_FILENAME = 'writer.lock'
+const MUTATION_MARKER_FILENAME = 'mutation.marker'
 const DIRECTORY_MODE = 0o700
 const FILE_MODE = 0o600
+export const LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES = 64 * 1024 * 1024
 const NONCE = /^[0-9a-f]{32}$/u
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+const PROCESS_TICKS = /^[0-9]+$/u
+const SHA256 = /^sha256:[0-9a-f]{64}$/u
 const MUTATION_KINDS: ReadonlySet<string> = new Set([
   'namespace_created',
   'namespace_renamed',
@@ -41,12 +48,14 @@ interface PersistedLease {
   readonly coreRepositoryId: string
   readonly holderId: string
   readonly fencingToken: number
+  readonly issuedAt: string
   readonly expiresAt: string
 }
 
 interface PersistedState {
   readonly schema: typeof STATE_SCHEMA
   readonly identity: AccessDatabaseIdentity
+  readonly limits: LocalNamespaceRepositoryLimits
   readonly generation: number
   readonly lastFencingToken: number
   readonly lease: PersistedLease | null
@@ -54,51 +63,161 @@ interface PersistedState {
   readonly outbox: readonly NamespaceOutboxRecord[]
 }
 
-interface HeldWriterLock {
+interface WriterLockRecord {
+  readonly schema: typeof LOCK_SCHEMA
   readonly token: string
+  readonly pid: number
+  readonly bootId: string
+  readonly processStartTicks: string
+}
+
+interface HeldWriterLock {
+  readonly record: WriterLockRecord
   readonly handle: FileHandle
   readonly metadata: Stats
 }
 
-export interface LocalNamespaceRepositoryOptions {
-  readonly expectedIdentity?: AccessDatabaseIdentity
+interface MutationMarkerRecord {
+  readonly schema: 'refgraph-access/local-mutation-marker/v1'
+  readonly operationId: string
+  readonly nextGeneration: number
+}
+
+const MUTATION_MARKER_SCHEMA = 'refgraph-access/local-mutation-marker/v1'
+
+export interface LocalNamespaceRepositoryLimits {
+  readonly maxStateBytes: number
+  readonly maxNamespaces: number
+  readonly maxOutboxRecords: number
+  readonly maxMutationDurationMs: number
+  readonly maxLeaseDurationMs: number
+}
+
+interface LocalNamespaceRepositoryRuntimeOptions {
   readonly now?: () => Date
+  /** Failure-injection seam for durability tests. Production callers must omit it. */
+  readonly monotonicNow?: () => number
   /** Failure-injection seam for durability tests. Production callers must omit it. */
   readonly beforeStateReplace?: (nextState: Uint8Array) => void | Promise<void>
   /** Failure-injection seam for ambiguous post-rename failures. Production callers must omit it. */
   readonly afterStateRename?: () => void | Promise<void>
 }
 
-class StateReplacementUncertainError extends AccessError {
+export interface LocalNamespaceRepositoryCreateOptions extends LocalNamespaceRepositoryRuntimeOptions {
+  readonly limits: LocalNamespaceRepositoryLimits
+}
+
+export interface LocalNamespaceRepositoryOpenOptions extends LocalNamespaceRepositoryRuntimeOptions {
+  readonly expectedIdentity: AccessDatabaseIdentity
+  readonly expectedLimits: LocalNamespaceRepositoryLimits
+}
+
+export type LocalWriterLockState = 'absent' | 'active' | 'stale' | 'unknown'
+
+export interface LocalRepositoryRecoveryInspection {
+  readonly identity: AccessDatabaseIdentity
+  readonly limits: LocalNamespaceRepositoryLimits
+  readonly generation: number
+  readonly stateSha256: string
+  readonly writerLock: {
+    readonly state: LocalWriterLockState
+    readonly token?: string
+    readonly reason: string
+  }
+  readonly mutationMarker: {
+    readonly present: boolean
+    readonly operationId?: string
+    readonly nextGeneration?: number
+  }
+  readonly recoverable: boolean
+}
+
+export interface LocalRepositoryRecoveryRequest {
+  readonly expectedIdentity: AccessDatabaseIdentity
+  readonly expectedLimits: LocalNamespaceRepositoryLimits
+  readonly expectedWriterLockToken?: string
+  readonly expectedMutationOperationId?: string
+  readonly quarantineReference: string
+  readonly coreIntegrityReference: string
+  readonly reconciliationReference: string
+}
+
+export interface LocalRepositoryRecoveryReceipt {
+  readonly identity: AccessDatabaseIdentity
+  readonly generation: number
+  readonly stateSha256: string
+  readonly clearedStaleWriterLock: boolean
+  readonly clearedMutationMarker: boolean
+  readonly quarantineReference: string
+  readonly coreIntegrityReference: string
+  readonly reconciliationReference: string
+}
+
+export interface LocalRepositorySnapshotInspection {
+  readonly identity: AccessDatabaseIdentity
+  readonly limits: LocalNamespaceRepositoryLimits
+  readonly generation: number
+  readonly stateSha256: string
+}
+
+export interface LocalRepositoryRestoreRequest {
+  readonly expectedIdentity: AccessDatabaseIdentity
+  readonly expectedLimits: LocalNamespaceRepositoryLimits
+  readonly expectedStateSha256: string
+  readonly newIdentity: AccessDatabaseIdentity
+  readonly epochLedgerEntry: EpochLedgerEntry
+  readonly backupReference: string
+  readonly quarantineReference: string
+  readonly coreIntegrityReference: string
+  readonly reconciliationReference: string
+}
+
+export interface LocalRepositoryRestoreReceipt {
+  readonly previousIdentity: AccessDatabaseIdentity
+  readonly newIdentity: AccessDatabaseIdentity
+  readonly previousStateSha256: string
+  readonly newStateSha256: string
+  readonly epochLedgerEntryHash: string
+  readonly backupReference: string
+  readonly quarantineReference: string
+  readonly coreIntegrityReference: string
+  readonly reconciliationReference: string
+}
+
+class StateReplacementRecoveryRequiredError extends AccessError {
   constructor(cause: unknown) {
     const detail = cause instanceof Error ? cause.message : String(cause)
-    super('DURABILITY_ERROR', `atomic state replacement outcome is uncertain: ${detail}`)
+    super('RECOVERY_REQUIRED', `state replacement requires offline recovery: ${detail}`)
   }
 }
 
 export class LocalNamespaceRepository implements DurableNamespaceRepository {
   readonly repositoryPath: string
   readonly identity: AccessDatabaseIdentity
+  readonly limits: LocalNamespaceRepositoryLimits
   readonly #now: () => Date
+  readonly #monotonicNow: () => number
   readonly #beforeStateReplace: ((nextState: Uint8Array) => void | Promise<void>) | undefined
   readonly #afterStateRename: (() => void | Promise<void>) | undefined
   readonly #writerLock: HeldWriterLock
   #state: PersistedState
   #tail: Promise<void> = Promise.resolve()
   #closed = false
-  #uncertain = false
+  #recoveryRequired = false
 
   private constructor(
     repositoryPath: string,
     state: PersistedState,
     writerLock: HeldWriterLock,
-    options: LocalNamespaceRepositoryOptions,
+    options: LocalNamespaceRepositoryRuntimeOptions,
   ) {
     this.repositoryPath = repositoryPath
     this.identity = cloneIdentity(state.identity)
+    this.limits = cloneLimits(state.limits)
     this.#state = state
     this.#writerLock = writerLock
     this.#now = options.now ?? (() => new Date())
+    this.#monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.#beforeStateReplace = options.beforeStateReplace
     this.#afterStateRename = options.afterStateRename
   }
@@ -106,10 +225,11 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
   static async create(
     repositoryPath: string,
     identity: AccessDatabaseIdentity,
-    options: LocalNamespaceRepositoryOptions = {},
+    options: LocalNamespaceRepositoryCreateOptions,
   ): Promise<LocalNamespaceRepository> {
     assertLinux()
     assertIdentity(identity)
+    const limits = validateLimits(options.limits)
     const resolved = resolve(repositoryPath)
     try {
       await mkdir(resolved, { mode: DIRECTORY_MODE })
@@ -120,6 +240,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     const state: PersistedState = {
       schema: STATE_SCHEMA,
       identity: cloneIdentity(identity),
+      limits,
       generation: 0,
       lastFencingToken: 0,
       lease: null,
@@ -128,7 +249,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     }
     const repository = new LocalNamespaceRepository(resolved, state, writerLock, options)
     try {
-      await repository.#persist(state)
+      await repository.#replaceState(state)
       return repository
     } catch (error) {
       await releaseWriterLock(resolved, writerLock).catch(() => undefined)
@@ -138,21 +259,234 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
 
   static async open(
     repositoryPath: string,
-    options: LocalNamespaceRepositoryOptions = {},
+    options: LocalNamespaceRepositoryOpenOptions,
   ): Promise<LocalNamespaceRepository> {
+    assertLinux()
+    assertIdentity(options.expectedIdentity)
+    const expectedLimits = validateLimits(options.expectedLimits)
+    const resolved = resolve(repositoryPath)
+    await requireDirectory(resolved)
+    const writerLock = await acquireWriterLock(resolved)
+    try {
+      const state = await readState(resolved)
+      assertSameIdentity(options.expectedIdentity, state.identity)
+      assertSameLimits(expectedLimits, state.limits)
+      if ((await readMutationMarker(resolved)) !== undefined) {
+        throw new AccessError(
+          'RECOVERY_REQUIRED',
+          'an incomplete or over-duration state replacement requires offline recovery',
+        )
+      }
+      return new LocalNamespaceRepository(resolved, state, writerLock, options)
+    } catch (error) {
+      await releaseWriterLock(resolved, writerLock).catch(() => undefined)
+      throw error
+    }
+  }
+
+  static async inspectRecovery(
+    repositoryPath: string,
+    options: Pick<LocalNamespaceRepositoryOpenOptions, 'expectedIdentity' | 'expectedLimits'>,
+  ): Promise<LocalRepositoryRecoveryInspection> {
+    assertLinux()
+    const resolved = resolve(repositoryPath)
+    await requireDirectory(resolved)
+    const state = await readState(resolved)
+    assertSameIdentity(options.expectedIdentity, state.identity)
+    assertSameLimits(options.expectedLimits, state.limits)
+    const writerLock = await inspectWriterLock(resolved)
+    const mutationMarker = await readMutationMarker(resolved)
+    return {
+      identity: cloneIdentity(state.identity),
+      limits: cloneLimits(state.limits),
+      generation: state.generation,
+      stateSha256: hashState(encodeState(state)),
+      writerLock,
+      mutationMarker:
+        mutationMarker === undefined
+          ? { present: false }
+          : {
+              present: true,
+              operationId: mutationMarker.operationId,
+              nextGeneration: mutationMarker.nextGeneration,
+            },
+      recoverable:
+        writerLock.state !== 'active' &&
+        writerLock.state !== 'unknown' &&
+        (writerLock.state === 'stale' || mutationMarker !== undefined),
+    }
+  }
+
+  static async recover(
+    repositoryPath: string,
+    request: LocalRepositoryRecoveryRequest,
+  ): Promise<LocalRepositoryRecoveryReceipt> {
+    assertRecoveryReference(request.quarantineReference, 'quarantine reference')
+    assertRecoveryReference(request.coreIntegrityReference, 'core integrity reference')
+    assertRecoveryReference(request.reconciliationReference, 'reconciliation reference')
+    const resolved = resolve(repositoryPath)
+    const inspection = await this.inspectRecovery(resolved, request)
+    if (!inspection.recoverable) {
+      throw new AccessError(
+        inspection.writerLock.state === 'active' ? 'REPOSITORY_BUSY' : 'RECOVERY_REQUIRED',
+        `repository is not recoverable: ${inspection.writerLock.reason}`,
+      )
+    }
+
+    if (inspection.writerLock.state === 'stale') {
+      if (
+        request.expectedWriterLockToken === undefined ||
+        request.expectedWriterLockToken !== inspection.writerLock.token
+      ) {
+        throw new AccessError('RECOVERY_REQUIRED', 'stale writer lock token does not match')
+      }
+    } else if (request.expectedWriterLockToken !== undefined) {
+      throw new AccessError('RECOVERY_REQUIRED', 'no stale writer lock matches the request')
+    }
+
+    if (inspection.mutationMarker.present) {
+      if (
+        request.expectedMutationOperationId === undefined ||
+        request.expectedMutationOperationId !== inspection.mutationMarker.operationId
+      ) {
+        throw new AccessError('RECOVERY_REQUIRED', 'mutation marker operation does not match')
+      }
+    } else if (request.expectedMutationOperationId !== undefined) {
+      throw new AccessError('RECOVERY_REQUIRED', 'no mutation marker matches the request')
+    }
+
+    let clearedStaleWriterLock = false
+    if (inspection.writerLock.state === 'stale' && request.expectedWriterLockToken !== undefined) {
+      await clearStaleWriterLock(resolved, request.expectedWriterLockToken)
+      clearedStaleWriterLock = true
+    }
+
+    const recoveryLock = await acquireWriterLock(resolved)
+    try {
+      const currentState = await readState(resolved)
+      assertSameIdentity(inspection.identity, currentState.identity)
+      assertSameLimits(inspection.limits, currentState.limits)
+      if (hashState(encodeState(currentState)) !== inspection.stateSha256) {
+        throw new AccessError('RECOVERY_REQUIRED', 'repository state changed during recovery')
+      }
+      const currentMarker = await readMutationMarker(resolved)
+      let clearedMutationMarker = false
+      if (inspection.mutationMarker.present) {
+        if (
+          currentMarker === undefined ||
+          currentMarker.operationId !== request.expectedMutationOperationId
+        ) {
+          throw new AccessError('RECOVERY_REQUIRED', 'mutation marker changed during recovery')
+        }
+        await clearMutationMarker(resolved, currentMarker.operationId)
+        clearedMutationMarker = true
+      } else if (currentMarker !== undefined) {
+        throw new AccessError('RECOVERY_REQUIRED', 'a mutation marker appeared during recovery')
+      }
+
+      return {
+        identity: cloneIdentity(inspection.identity),
+        generation: inspection.generation,
+        stateSha256: inspection.stateSha256,
+        clearedStaleWriterLock,
+        clearedMutationMarker,
+        quarantineReference: request.quarantineReference,
+        coreIntegrityReference: request.coreIntegrityReference,
+        reconciliationReference: request.reconciliationReference,
+      }
+    } finally {
+      await releaseWriterLock(resolved, recoveryLock)
+    }
+  }
+
+  static async inspectClosedSnapshot(
+    repositoryPath: string,
+    options: Pick<LocalNamespaceRepositoryOpenOptions, 'expectedIdentity' | 'expectedLimits'>,
+  ): Promise<LocalRepositorySnapshotInspection> {
     assertLinux()
     const resolved = resolve(repositoryPath)
     await requireDirectory(resolved)
     const writerLock = await acquireWriterLock(resolved)
     try {
       const state = await readState(resolved)
-      if (options.expectedIdentity !== undefined) {
-        assertSameIdentity(options.expectedIdentity, state.identity)
+      assertSameIdentity(options.expectedIdentity, state.identity)
+      assertSameLimits(options.expectedLimits, state.limits)
+      if ((await readMutationMarker(resolved)) !== undefined) {
+        throw new AccessError('RECOVERY_REQUIRED', 'snapshot inspection found a mutation marker')
       }
-      return new LocalNamespaceRepository(resolved, state, writerLock, options)
-    } catch (error) {
-      await releaseWriterLock(resolved, writerLock).catch(() => undefined)
-      throw error
+      return {
+        identity: cloneIdentity(state.identity),
+        limits: cloneLimits(state.limits),
+        generation: state.generation,
+        stateSha256: hashState(encodeState(state)),
+      }
+    } finally {
+      await releaseWriterLock(resolved, writerLock)
+    }
+  }
+
+  static async rebindRestoredEpoch(
+    repositoryPath: string,
+    request: LocalRepositoryRestoreRequest,
+  ): Promise<LocalRepositoryRestoreReceipt> {
+    assertLinux()
+    assertIdentity(request.expectedIdentity)
+    assertIdentity(request.newIdentity)
+    const expectedLimits = validateLimits(request.expectedLimits)
+    assertRestoreIdentity(request.expectedIdentity, request.newIdentity)
+    assertEpochLedgerEntry(request.epochLedgerEntry, request.newIdentity)
+    if (!SHA256.test(request.expectedStateSha256)) {
+      throw new AccessError('RECOVERY_REQUIRED', 'expected backup state SHA-256 is invalid')
+    }
+    assertRecoveryReference(request.backupReference, 'backup reference')
+    assertRecoveryReference(request.quarantineReference, 'quarantine reference')
+    assertRecoveryReference(request.coreIntegrityReference, 'core integrity reference')
+    assertRecoveryReference(request.reconciliationReference, 'reconciliation reference')
+
+    const resolved = resolve(repositoryPath)
+    await requireDirectory(resolved)
+    const writerLock = await acquireWriterLock(resolved)
+    let repository: LocalNamespaceRepository | undefined
+    try {
+      const state = await readState(resolved)
+      assertSameIdentity(request.expectedIdentity, state.identity)
+      assertSameLimits(expectedLimits, state.limits)
+      if ((await readMutationMarker(resolved)) !== undefined) {
+        throw new AccessError('RECOVERY_REQUIRED', 'restore rebind found a mutation marker')
+      }
+      const previousBytes = encodeState(state)
+      const previousStateSha256 = hashState(previousBytes)
+      if (previousStateSha256 !== request.expectedStateSha256) {
+        throw new AccessError(
+          'RECOVERY_REQUIRED',
+          'restored state does not match the verified backup SHA-256',
+        )
+      }
+      repository = new LocalNamespaceRepository(resolved, state, writerLock, {})
+      const rebound: PersistedState = {
+        ...state,
+        identity: cloneIdentity(request.newIdentity),
+        lastFencingToken: 0,
+        lease: null,
+      }
+      await repository.#replaceState(rebound)
+      return {
+        previousIdentity: cloneIdentity(state.identity),
+        newIdentity: cloneIdentity(rebound.identity),
+        previousStateSha256,
+        newStateSha256: hashState(encodeState(rebound)),
+        epochLedgerEntryHash: request.epochLedgerEntry.entryHash,
+        backupReference: request.backupReference,
+        quarantineReference: request.quarantineReference,
+        coreIntegrityReference: request.coreIntegrityReference,
+        reconciliationReference: request.reconciliationReference,
+      }
+    } finally {
+      if (repository === undefined) {
+        await releaseWriterLock(resolved, writerLock)
+      } else {
+        await repository.close()
+      }
     }
   }
 
@@ -210,9 +544,10 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
         )
       }
       assertNonEmpty(request.holderId, 'lease holder ID')
-      const expiresAt = requireFutureInstant(request.expiresAt, this.#now())
+      const now = this.#now()
+      const expiresAt = requireFutureInstant(request.expiresAt, now, this.limits.maxLeaseDurationMs)
       const current = this.#state.lease
-      if (current !== null && Date.parse(current.expiresAt) > this.#now().getTime()) {
+      if (current !== null && Date.parse(current.expiresAt) > now.getTime()) {
         throw new AccessError('REPOSITORY_BUSY', 'coordinator lease is already active')
       }
       const nextToken = this.#state.lastFencingToken + 1
@@ -223,6 +558,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
         coreRepositoryId: request.coreRepositoryId,
         holderId: request.holderId,
         fencingToken: nextToken,
+        issuedAt: now.toISOString(),
         expiresAt,
       }
       await this.#replaceState({
@@ -230,7 +566,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
         lastFencingToken: nextToken,
         lease,
       })
-      return publicLease(lease)
+      return publicLease(lease, this.identity)
     })
   }
 
@@ -242,12 +578,14 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     return this.#exclusive(async () => {
       assertNonEmpty(holderId, 'lease holder ID')
       const current = this.#requireCurrentLease(fencingToken, holderId)
+      const now = this.#now()
       const renewed: PersistedLease = {
         ...current,
-        expiresAt: requireFutureInstant(expiresAt, this.#now()),
+        issuedAt: now.toISOString(),
+        expiresAt: requireFutureInstant(expiresAt, now, this.limits.maxLeaseDurationMs),
       }
       await this.#replaceState({ ...this.#state, lease: renewed })
-      return publicLease(renewed)
+      return publicLease(renewed, this.identity)
     })
   }
 
@@ -257,7 +595,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
       const current = this.#state.lease
       if (
         current === null ||
-        current.fencingToken !== fencingToken ||
+        !tokenMatches(fencingToken, current.fencingToken, this.identity.epoch) ||
         current.holderId !== holderId
       ) {
         throw new AccessError('FENCED_WRITER', 'coordinator lease is not owned by this writer')
@@ -308,7 +646,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     const lease = this.#state.lease
     if (
       lease === null ||
-      lease.fencingToken !== fencingToken ||
+      !tokenMatches(fencingToken, lease.fencingToken, this.identity.epoch) ||
       Date.parse(lease.expiresAt) <= this.#now().getTime()
     ) {
       throw new AccessError('FENCED_WRITER', 'coordinator lease is absent, expired, or stale')
@@ -319,7 +657,7 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     const lease = this.#state.lease
     if (
       lease === null ||
-      lease.fencingToken !== fencingToken ||
+      !tokenMatches(fencingToken, lease.fencingToken, this.identity.epoch) ||
       lease.holderId !== holderId ||
       Date.parse(lease.expiresAt) <= this.#now().getTime()
     ) {
@@ -332,16 +670,23 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
     try {
       await this.#persist(next)
     } catch (error) {
-      if (error instanceof StateReplacementUncertainError) this.#uncertain = true
+      if (error instanceof AccessError && error.code === 'RECOVERY_REQUIRED') {
+        this.#recoveryRequired = true
+      }
       throw error
     }
     this.#state = next
   }
 
   #persist(next: PersistedState): Promise<void> {
+    const bytes = encodeState(next)
+    assertStateWithinLimits(next, bytes.byteLength)
     return replaceStateFile(
       this.repositoryPath,
-      encodeState(next),
+      bytes,
+      next.generation,
+      this.limits.maxMutationDurationMs,
+      this.#monotonicNow,
       this.#beforeStateReplace,
       this.#afterStateRename,
     )
@@ -352,10 +697,10 @@ export class LocalNamespaceRepository implements DurableNamespaceRepository {
       if (this.#closed && !allowClosed) {
         throw new AccessError('DURABILITY_ERROR', 'repository is closed')
       }
-      if (this.#uncertain && !allowClosed) {
+      if (this.#recoveryRequired && !allowClosed) {
         throw new AccessError(
-          'DURABILITY_ERROR',
-          'repository is fenced after an uncertain state replacement',
+          'RECOVERY_REQUIRED',
+          'repository is fenced until offline recovery is completed',
         )
       }
       return operation()
@@ -375,7 +720,16 @@ async function readState(repositoryPath: string): Promise<PersistedState> {
     handle = await open(statePath, constants.O_RDONLY | constants.O_NOFOLLOW)
     const metadata = await handle.stat()
     if (!metadata.isFile()) throw new Error('state path is not a regular file')
-    return decodeState(new Uint8Array(await handle.readFile()))
+    if (metadata.size < 1 || metadata.size > LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES) {
+      throw new AccessError(
+        'OPERATING_LIMIT_EXCEEDED',
+        'state file is empty or exceeds the absolute read limit',
+      )
+    }
+    const bytes = new Uint8Array(await handle.readFile())
+    const state = decodeState(bytes)
+    assertStateWithinLimits(state, bytes.byteLength)
+    return state
   } catch (error) {
     if (error instanceof AccessError) throw error
     throw durabilityError('state read', error)
@@ -387,14 +741,25 @@ async function readState(repositoryPath: string): Promise<PersistedState> {
 async function replaceStateFile(
   repositoryPath: string,
   bytes: Uint8Array,
+  nextGeneration: number,
+  maxMutationDurationMs: number,
+  monotonicNow: () => number,
   beforeStateReplace: ((nextState: Uint8Array) => void | Promise<void>) | undefined,
   afterStateRename: (() => void | Promise<void>) | undefined,
 ): Promise<void> {
   const statePath = join(repositoryPath, STATE_FILENAME)
   const temporaryPath = join(repositoryPath, `.state.${randomUUID()}.tmp`)
+  const operationId = randomUUID()
   let handle: FileHandle | undefined
+  let markerCreated = false
   let published = false
+  const startedAt = monotonicNow()
+  if (!Number.isFinite(startedAt)) {
+    throw new AccessError('DURABILITY_ERROR', 'monotonic clock returned a non-finite value')
+  }
   try {
+    await createMutationMarker(repositoryPath, { operationId, nextGeneration })
+    markerCreated = true
     const existing = await lstat(statePath).catch((error: unknown) => {
       if (isNodeError(error, 'ENOENT')) return undefined
       throw error
@@ -417,17 +782,49 @@ async function replaceStateFile(
     await afterStateRename?.()
     await syncDirectory(repositoryPath)
   } catch (error) {
-    if (published) throw new StateReplacementUncertainError(error)
+    if (published) throw new StateReplacementRecoveryRequiredError(error)
+    if (markerCreated) {
+      try {
+        await clearMutationMarker(repositoryPath, operationId)
+      } catch (cleanupError) {
+        throw new StateReplacementRecoveryRequiredError(cleanupError)
+      }
+    }
+    if (error instanceof AccessError) throw error
     throw durabilityError('atomic state replacement', error)
   } finally {
     if (handle !== undefined) await handle.close().catch(() => undefined)
     if (!published) await unlink(temporaryPath).catch(() => undefined)
   }
+
+  const finishedAt = monotonicNow()
+  const elapsed = finishedAt - startedAt
+  if (!Number.isFinite(finishedAt) || elapsed < 0 || elapsed > maxMutationDurationMs) {
+    throw new StateReplacementRecoveryRequiredError(
+      `committed state replacement exceeded ${String(maxMutationDurationMs)}ms`,
+    )
+  }
+  try {
+    await clearMutationMarker(repositoryPath, operationId)
+  } catch (error) {
+    throw new StateReplacementRecoveryRequiredError(error)
+  }
 }
 
 async function acquireWriterLock(repositoryPath: string): Promise<HeldWriterLock> {
   const lockPath = join(repositoryPath, LOCK_FILENAME)
-  const token = randomUUID()
+  let record: WriterLockRecord
+  try {
+    record = {
+      schema: LOCK_SCHEMA,
+      token: randomUUID(),
+      pid: process.pid,
+      bootId: await readBootId(),
+      processStartTicks: await readProcessStartTicks(process.pid),
+    }
+  } catch (error) {
+    throw durabilityError('writer process identity', error)
+  }
   let handle: FileHandle | undefined
   try {
     handle = await open(
@@ -435,11 +832,10 @@ async function acquireWriterLock(repositoryPath: string): Promise<HeldWriterLock
       constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
       FILE_MODE,
     )
-    const record = `${JSON.stringify({ schema: LOCK_SCHEMA, token, pid: process.pid })}\n`
-    await handle.writeFile(record)
+    await handle.writeFile(encodeWriterLock(record))
     await handle.sync()
     await syncDirectory(repositoryPath)
-    return { token, handle, metadata: await handle.stat() }
+    return { record, handle, metadata: await handle.stat() }
   } catch (error) {
     if (handle !== undefined) await handle.close().catch(() => undefined)
     if (isNodeError(error, 'EEXIST')) {
@@ -459,12 +855,13 @@ async function releaseWriterLock(
   try {
     inspection = await open(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW)
     const metadata = await inspection.stat()
-    const record = JSON.parse(await inspection.readFile({ encoding: 'utf8' })) as unknown
+    const record = decodeWriterLock(await inspection.readFile({ encoding: 'utf8' }))
     if (
       !sameFile(metadata, writerLock.metadata) ||
-      !isObject(record) ||
-      record['schema'] !== LOCK_SCHEMA ||
-      record['token'] !== writerLock.token
+      record.token !== writerLock.record.token ||
+      record.pid !== writerLock.record.pid ||
+      record.bootId !== writerLock.record.bootId ||
+      record.processStartTicks !== writerLock.record.processStartTicks
     ) {
       throw new Error('writer lock ownership changed')
     }
@@ -478,10 +875,281 @@ async function releaseWriterLock(
   }
 }
 
+async function inspectWriterLock(
+  repositoryPath: string,
+): Promise<LocalRepositoryRecoveryInspection['writerLock']> {
+  const lockPath = join(repositoryPath, LOCK_FILENAME)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const metadata = await handle.stat()
+    if (!metadata.isFile()) {
+      return { state: 'unknown', reason: 'writer lock is not a regular file' }
+    }
+    const record = decodeWriterLock(await handle.readFile({ encoding: 'utf8' }))
+    return await classifyWriterLock(record)
+  } catch (error) {
+    if (isNodeError(error, 'ENOENT')) {
+      return { state: 'absent', reason: 'writer lock is absent' }
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    return { state: 'unknown', reason: `writer lock cannot be verified: ${detail}` }
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined)
+  }
+}
+
+async function classifyWriterLock(
+  record: WriterLockRecord,
+): Promise<LocalRepositoryRecoveryInspection['writerLock']> {
+  try {
+    const currentBootId = await readBootId()
+    if (record.bootId !== currentBootId) {
+      return {
+        state: 'stale',
+        token: record.token,
+        reason: 'writer lock was created during a different system boot',
+      }
+    }
+    let currentStartTicks: string
+    try {
+      currentStartTicks = await readProcessStartTicks(record.pid)
+    } catch (error) {
+      if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ESRCH')) {
+        return {
+          state: 'stale',
+          token: record.token,
+          reason: 'writer process no longer exists',
+        }
+      }
+      throw error
+    }
+    if (currentStartTicks !== record.processStartTicks) {
+      return {
+        state: 'stale',
+        token: record.token,
+        reason: 'writer PID has been reused by a different process',
+      }
+    }
+    return {
+      state: 'active',
+      token: record.token,
+      reason: 'writer process identity is still live',
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return {
+      state: 'unknown',
+      token: record.token,
+      reason: `writer process liveness is unknown: ${detail}`,
+    }
+  }
+}
+
+async function clearStaleWriterLock(repositoryPath: string, expectedToken: string): Promise<void> {
+  const lockPath = join(repositoryPath, LOCK_FILENAME)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const metadata = await handle.stat()
+    if (!metadata.isFile()) throw new Error('writer lock is not a regular file')
+    const record = decodeWriterLock(await handle.readFile({ encoding: 'utf8' }))
+    if (record.token !== expectedToken) {
+      throw new AccessError('RECOVERY_REQUIRED', 'writer lock changed during recovery')
+    }
+    const classification = await classifyWriterLock(record)
+    if (classification.state !== 'stale') {
+      throw new AccessError(
+        classification.state === 'active' ? 'REPOSITORY_BUSY' : 'RECOVERY_REQUIRED',
+        `writer lock is no longer provably stale: ${classification.reason}`,
+      )
+    }
+    await unlink(lockPath)
+    await syncDirectory(repositoryPath)
+  } catch (error) {
+    if (error instanceof AccessError) throw error
+    throw durabilityError('stale writer lock recovery', error)
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined)
+  }
+}
+
+function encodeWriterLock(record: WriterLockRecord): string {
+  return `${JSON.stringify(record)}\n`
+}
+
+function decodeWriterLock(text: string): WriterLockRecord {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    throw durabilityError('writer lock decode', error)
+  }
+  if (!isObject(value) || value['schema'] !== LOCK_SCHEMA) {
+    throw new AccessError('DURABILITY_ERROR', 'writer lock schema is invalid')
+  }
+  const token = value['token']
+  const pid = value['pid']
+  const bootId = value['bootId']
+  const processStartTicks = value['processStartTicks']
+  if (
+    typeof token !== 'string' ||
+    !UUID.test(token) ||
+    !Number.isSafeInteger(pid) ||
+    (pid as number) < 1 ||
+    typeof bootId !== 'string' ||
+    !UUID.test(bootId) ||
+    typeof processStartTicks !== 'string' ||
+    !PROCESS_TICKS.test(processStartTicks)
+  ) {
+    throw new AccessError('DURABILITY_ERROR', 'writer lock fields are invalid')
+  }
+  const record: WriterLockRecord = {
+    schema: LOCK_SCHEMA,
+    token,
+    pid: pid as number,
+    bootId,
+    processStartTicks,
+  }
+  if (text !== encodeWriterLock(record)) {
+    throw new AccessError('DURABILITY_ERROR', 'writer lock bytes are not canonical')
+  }
+  return record
+}
+
+async function readBootId(): Promise<string> {
+  const bootId = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
+  if (!UUID.test(bootId)) throw new Error('Linux boot ID is invalid')
+  return bootId
+}
+
+async function readProcessStartTicks(pid: number): Promise<string> {
+  const stat = await readFile(`/proc/${String(pid)}/stat`, 'utf8')
+  const commandEnd = stat.lastIndexOf(')')
+  if (commandEnd < 0) throw new Error('process stat command field is invalid')
+  const fields = stat
+    .slice(commandEnd + 1)
+    .trim()
+    .split(/\s+/u)
+  const startTicks = fields[19]
+  if (startTicks === undefined || !PROCESS_TICKS.test(startTicks)) {
+    throw new Error('process start ticks are invalid')
+  }
+  return startTicks
+}
+
+async function createMutationMarker(
+  repositoryPath: string,
+  input: Pick<MutationMarkerRecord, 'operationId' | 'nextGeneration'>,
+): Promise<void> {
+  const markerPath = join(repositoryPath, MUTATION_MARKER_FILENAME)
+  const record: MutationMarkerRecord = { schema: MUTATION_MARKER_SCHEMA, ...input }
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(
+      markerPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      FILE_MODE,
+    )
+    await handle.writeFile(encodeMutationMarker(record))
+    await handle.sync()
+    await handle.close()
+    handle = undefined
+    await syncDirectory(repositoryPath)
+  } catch (error) {
+    if (isNodeError(error, 'EEXIST')) {
+      throw new AccessError('RECOVERY_REQUIRED', 'a prior mutation marker requires recovery')
+    }
+    if (error instanceof AccessError) throw error
+    throw durabilityError('mutation marker creation', error)
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined)
+  }
+}
+
+async function readMutationMarker(
+  repositoryPath: string,
+): Promise<MutationMarkerRecord | undefined> {
+  const markerPath = join(repositoryPath, MUTATION_MARKER_FILENAME)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const metadata = await handle.stat()
+    if (!metadata.isFile()) throw new Error('mutation marker is not a regular file')
+    return decodeMutationMarker(await handle.readFile({ encoding: 'utf8' }))
+  } catch (error) {
+    if (isNodeError(error, 'ENOENT')) return undefined
+    if (error instanceof AccessError) throw error
+    throw durabilityError('mutation marker read', error)
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined)
+  }
+}
+
+async function clearMutationMarker(
+  repositoryPath: string,
+  expectedOperationId: string,
+): Promise<void> {
+  const markerPath = join(repositoryPath, MUTATION_MARKER_FILENAME)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(markerPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const metadata = await handle.stat()
+    if (!metadata.isFile()) throw new Error('mutation marker is not a regular file')
+    const marker = decodeMutationMarker(await handle.readFile({ encoding: 'utf8' }))
+    if (marker.operationId !== expectedOperationId) {
+      throw new AccessError('RECOVERY_REQUIRED', 'mutation marker changed during recovery')
+    }
+    await unlink(markerPath)
+    await syncDirectory(repositoryPath)
+  } catch (error) {
+    if (error instanceof AccessError) throw error
+    throw durabilityError('mutation marker removal', error)
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined)
+  }
+}
+
+function encodeMutationMarker(record: MutationMarkerRecord): string {
+  return `${JSON.stringify(record)}\n`
+}
+
+function decodeMutationMarker(text: string): MutationMarkerRecord {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    throw durabilityError('mutation marker decode', error)
+  }
+  if (!isObject(value) || value['schema'] !== MUTATION_MARKER_SCHEMA) {
+    throw new AccessError('DURABILITY_ERROR', 'mutation marker schema is invalid')
+  }
+  const operationId = value['operationId']
+  const nextGeneration = value['nextGeneration']
+  if (
+    typeof operationId !== 'string' ||
+    !UUID.test(operationId) ||
+    !Number.isSafeInteger(nextGeneration) ||
+    (nextGeneration as number) < 0
+  ) {
+    throw new AccessError('DURABILITY_ERROR', 'mutation marker fields are invalid')
+  }
+  const marker: MutationMarkerRecord = {
+    schema: MUTATION_MARKER_SCHEMA,
+    operationId,
+    nextGeneration: nextGeneration as number,
+  }
+  if (text !== encodeMutationMarker(marker)) {
+    throw new AccessError('DURABILITY_ERROR', 'mutation marker bytes are not canonical')
+  }
+  return marker
+}
+
 function encodeState(state: PersistedState): Uint8Array {
   const canonical = {
     schema: STATE_SCHEMA,
     identity: cloneIdentity(state.identity),
+    limits: cloneLimits(state.limits),
     generation: state.generation,
     lastFencingToken: state.lastFencingToken,
     lease: state.lease === null ? null : { ...state.lease },
@@ -511,6 +1179,7 @@ function validateState(value: unknown): PersistedState {
     throw new AccessError('DURABILITY_ERROR', 'state schema is invalid')
   }
   const identity = validateIdentity(value['identity'])
+  const limits = validateLimits(value['limits'])
   const generation = requireNonNegativeInteger(value['generation'], 'generation')
   const lastFencingToken = requireNonNegativeInteger(
     value['lastFencingToken'],
@@ -533,16 +1202,22 @@ function validateState(value: unknown): PersistedState {
       throw new AccessError('DURABILITY_ERROR', 'outbox generations are not contiguous')
     }
   })
-  const lease = validateLease(value['lease'], lastFencingToken)
-  return {
+  const lease = validateLease(value['lease'], lastFencingToken, limits)
+  if (lease !== null && lease.coreRepositoryId !== identity.coreRepositoryId) {
+    throw new AccessError('DURABILITY_ERROR', 'lease core repository does not match identity')
+  }
+  const state: PersistedState = {
     schema: STATE_SCHEMA,
     identity,
+    limits,
     generation,
     lastFencingToken,
     lease,
     records,
     outbox,
   }
+  assertStateWithinLimits(state)
+  return state
 }
 
 function validateIdentity(value: unknown): AccessDatabaseIdentity {
@@ -666,26 +1341,36 @@ function validateOutboxRecord(value: unknown): NamespaceOutboxRecord {
   }
 }
 
-function validateLease(value: unknown, lastFencingToken: number): PersistedLease | null {
+function validateLease(
+  value: unknown,
+  lastFencingToken: number,
+  limits: LocalNamespaceRepositoryLimits,
+): PersistedLease | null {
   if (value === null) return null
   if (!isObject(value)) throw new AccessError('DURABILITY_ERROR', 'lease is invalid')
   const coreRepositoryId = value['coreRepositoryId']
   const holderId = value['holderId']
   const fencingToken = requireNonNegativeInteger(value['fencingToken'], 'fencing token')
+  const issuedAt = value['issuedAt']
   const expiresAt = value['expiresAt']
   if (
     typeof coreRepositoryId !== 'string' ||
     typeof holderId !== 'string' ||
     fencingToken < 1 ||
     fencingToken > lastFencingToken ||
+    typeof issuedAt !== 'string' ||
     typeof expiresAt !== 'string'
   ) {
     throw new AccessError('DURABILITY_ERROR', 'lease fields are invalid')
   }
   assertNonEmpty(coreRepositoryId, 'core repository ID')
   assertNonEmpty(holderId, 'lease holder ID')
-  requireInstant(expiresAt, 'lease expiry')
-  return { coreRepositoryId, holderId, fencingToken, expiresAt }
+  const issued = requireInstant(issuedAt, 'lease issue time')
+  const expiry = requireInstant(expiresAt, 'lease expiry')
+  if (expiry <= issued || expiry - issued > limits.maxLeaseDurationMs) {
+    throw new AccessError('DURABILITY_ERROR', 'persisted lease exceeds its operating limit')
+  }
+  return { coreRepositoryId, holderId, fencingToken, issuedAt, expiresAt }
 }
 
 function validateRecordGraph(records: readonly NamespaceRecord[]): void {
@@ -735,6 +1420,10 @@ function cloneIdentity(identity: AccessDatabaseIdentity): AccessDatabaseIdentity
   }
 }
 
+function cloneLimits(limits: LocalNamespaceRepositoryLimits): LocalNamespaceRepositoryLimits {
+  return { ...limits }
+}
+
 function cloneRecord(record: NamespaceRecord): NamespaceRecord {
   return {
     ...record,
@@ -750,8 +1439,25 @@ function cloneOutboxRecord(record: NamespaceOutboxRecord): NamespaceOutboxRecord
   return { ...record, record: cloneRecord(record.record) }
 }
 
-function publicLease(lease: PersistedLease): CoordinatorLease {
-  return { ...lease, fencingToken: lease.fencingToken as FencingToken }
+function publicLease(lease: PersistedLease, identity: AccessDatabaseIdentity): CoordinatorLease {
+  return {
+    coreRepositoryId: lease.coreRepositoryId,
+    holderId: lease.holderId,
+    fencingToken: { epoch: { ...identity.epoch }, value: lease.fencingToken },
+    expiresAt: lease.expiresAt,
+  }
+}
+
+function tokenMatches(
+  token: FencingToken,
+  value: number,
+  epoch: AccessDatabaseIdentity['epoch'],
+): boolean {
+  return (
+    token.value === value &&
+    token.epoch.sequence === epoch.sequence &&
+    token.epoch.nonce === epoch.nonce
+  )
 }
 
 function toRecordMap(records: readonly NamespaceRecord[]): Map<NamespaceID, NamespaceRecord> {
@@ -764,6 +1470,101 @@ function compareRecordId(left: NamespaceRecord, right: NamespaceRecord): number 
 
 function assertIdentity(identity: AccessDatabaseIdentity): void {
   validateIdentity(identity)
+}
+
+function validateLimits(value: unknown): LocalNamespaceRepositoryLimits {
+  if (!isObject(value)) {
+    throw new AccessError('DURABILITY_ERROR', 'repository operating limits are invalid')
+  }
+  const limits: LocalNamespaceRepositoryLimits = {
+    maxStateBytes: requirePositiveInteger(value['maxStateBytes'], 'maximum state bytes'),
+    maxNamespaces: requirePositiveInteger(value['maxNamespaces'], 'maximum namespaces'),
+    maxOutboxRecords: requirePositiveInteger(value['maxOutboxRecords'], 'maximum outbox records'),
+    maxMutationDurationMs: requirePositiveInteger(
+      value['maxMutationDurationMs'],
+      'maximum mutation duration',
+    ),
+    maxLeaseDurationMs: requirePositiveInteger(
+      value['maxLeaseDurationMs'],
+      'maximum lease duration',
+    ),
+  }
+  if (limits.maxStateBytes > LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES) {
+    throw new AccessError(
+      'DURABILITY_ERROR',
+      `maximum state bytes must not exceed ${String(LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES)}`,
+    )
+  }
+  return limits
+}
+
+function assertSameLimits(
+  expected: LocalNamespaceRepositoryLimits,
+  actual: LocalNamespaceRepositoryLimits,
+): void {
+  const validated = validateLimits(expected)
+  if (
+    validated.maxStateBytes !== actual.maxStateBytes ||
+    validated.maxNamespaces !== actual.maxNamespaces ||
+    validated.maxOutboxRecords !== actual.maxOutboxRecords ||
+    validated.maxMutationDurationMs !== actual.maxMutationDurationMs ||
+    validated.maxLeaseDurationMs !== actual.maxLeaseDurationMs
+  ) {
+    throw new AccessError(
+      'OPERATING_LIMIT_MISMATCH',
+      'configured operating limits do not match the persisted repository limits',
+    )
+  }
+}
+
+function assertRestoreIdentity(
+  previous: AccessDatabaseIdentity,
+  next: AccessDatabaseIdentity,
+): void {
+  if (
+    next.coreRepositoryId !== previous.coreRepositoryId ||
+    next.databaseId !== previous.databaseId ||
+    next.epoch.sequence <= previous.epoch.sequence ||
+    next.epoch.nonce === previous.epoch.nonce
+  ) {
+    throw new AccessError(
+      'RECOVERY_REQUIRED',
+      'restore identity must preserve composition and advance to a fresh epoch',
+    )
+  }
+}
+
+function assertEpochLedgerEntry(entry: EpochLedgerEntry, identity: AccessDatabaseIdentity): void {
+  if (
+    entry.coreRepositoryId !== identity.coreRepositoryId ||
+    entry.accessDatabaseId !== identity.databaseId ||
+    entry.epoch.sequence !== identity.epoch.sequence ||
+    entry.epoch.nonce !== identity.epoch.nonce ||
+    !SHA256.test(entry.entryHash) ||
+    (entry.priorEntryHash !== null && !SHA256.test(entry.priorEntryHash))
+  ) {
+    throw new AccessError(
+      'RECOVERY_REQUIRED',
+      'epoch ledger entry does not match the restored database identity',
+    )
+  }
+  assertRecoveryReference(entry.actionId, 'epoch ledger action ID')
+}
+
+function hashState(bytes: Uint8Array): string {
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+}
+
+function assertStateWithinLimits(state: PersistedState, encodedBytes?: number): void {
+  if (state.records.length > state.limits.maxNamespaces) {
+    throw new AccessError('OPERATING_LIMIT_EXCEEDED', 'namespace count exceeds operating limit')
+  }
+  if (state.outbox.length > state.limits.maxOutboxRecords) {
+    throw new AccessError('OPERATING_LIMIT_EXCEEDED', 'outbox count exceeds operating limit')
+  }
+  if (encodedBytes !== undefined && encodedBytes > state.limits.maxStateBytes) {
+    throw new AccessError('OPERATING_LIMIT_EXCEEDED', 'state bytes exceed operating limit')
+  }
 }
 
 function assertSameIdentity(
@@ -781,10 +1582,17 @@ function assertSameIdentity(
   }
 }
 
-function requireFutureInstant(value: string, now: Date): string {
+function requireFutureInstant(value: string, now: Date, maximumDurationMs: number): string {
+  if (!Number.isFinite(now.getTime())) {
+    throw new AccessError('DURABILITY_ERROR', 'current time is invalid')
+  }
   const instant = requireInstant(value, 'lease expiry')
-  if (instant <= now.getTime()) {
+  const duration = instant - now.getTime()
+  if (duration <= 0) {
     throw new AccessError('DURABILITY_ERROR', 'lease expiry must be in the future')
+  }
+  if (duration > maximumDurationMs) {
+    throw new AccessError('OPERATING_LIMIT_EXCEEDED', 'lease duration exceeds operating limit')
   }
   return value
 }
@@ -812,6 +1620,19 @@ function requireNonNegativeInteger(value: unknown, name: string): number {
     throw new AccessError('DURABILITY_ERROR', `${name} must be a non-negative safe integer`)
   }
   return value as number
+}
+
+function requirePositiveInteger(value: unknown, name: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new AccessError('DURABILITY_ERROR', `${name} must be a positive safe integer`)
+  }
+  return value as number
+}
+
+function assertRecoveryReference(value: string, name: string): void {
+  if (value.length < 1 || value.length > 512) {
+    throw new AccessError('RECOVERY_REQUIRED', `${name} must contain 1 to 512 characters`)
+  }
 }
 
 async function requireDirectory(path: string): Promise<void> {

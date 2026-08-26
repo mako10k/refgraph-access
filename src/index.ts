@@ -1,7 +1,21 @@
 export { AccessError } from './errors.js'
 export type { AccessErrorCode } from './errors.js'
-export { LocalNamespaceRepository } from './local-repository.js'
-export type { LocalNamespaceRepositoryOptions } from './local-repository.js'
+export {
+  LOCAL_NAMESPACE_ABSOLUTE_MAX_STATE_BYTES,
+  LocalNamespaceRepository,
+} from './local-repository.js'
+export type {
+  LocalNamespaceRepositoryCreateOptions,
+  LocalNamespaceRepositoryLimits,
+  LocalNamespaceRepositoryOpenOptions,
+  LocalRepositoryRecoveryInspection,
+  LocalRepositoryRecoveryReceipt,
+  LocalRepositoryRecoveryRequest,
+  LocalRepositoryRestoreReceipt,
+  LocalRepositoryRestoreRequest,
+  LocalRepositorySnapshotInspection,
+  LocalWriterLockState,
+} from './local-repository.js'
 export { MemoryNamespaceRepository } from './memory-repository.js'
 export { namespaceId, NamespaceAccess, principalId } from './namespace-access.js'
 export { PERMISSIONS } from './types.js'

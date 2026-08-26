@@ -1,10 +1,8 @@
 declare const principalIdBrand: unique symbol
 declare const namespaceIdBrand: unique symbol
-declare const fencingTokenBrand: unique symbol
 
 export type PrincipalID = string & { readonly [principalIdBrand]: true }
 export type NamespaceID = string & { readonly [namespaceIdBrand]: true }
-export type FencingToken = number & { readonly [fencingTokenBrand]: true }
 
 export const PERMISSIONS = ['read', 'write', 'query', 'manage_namespace', 'manage_members'] as const
 export type Permission = (typeof PERMISSIONS)[number]
@@ -62,6 +60,11 @@ export interface NamespaceRepository {
 export interface DatabaseEpoch {
   readonly sequence: number
   readonly nonce: string
+}
+
+export interface FencingToken {
+  readonly epoch: DatabaseEpoch
+  readonly value: number
 }
 
 export interface AccessDatabaseIdentity {
